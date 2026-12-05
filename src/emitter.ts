@@ -1435,47 +1435,15 @@ export class Emitter {
   }
 
   private resolvePartial(target: TypeNode): JSONSchema {
-    // For references, look up the declaration and make all properties optional
-    if (target.kind === "reference") {
-      const decl = this.declarations.get(target.name);
-      if (decl && (decl.kind === "interface" || (decl.kind === "type_alias" && decl.type.kind === "object"))) {
-        const props = decl.kind === "interface" ? decl.properties : (decl.type as any).properties;
-        const schema = this.emitObjectType(
-          props.map((p: PropertyNode) => ({ ...p, optional: true }))
-        );
-        return schema;
-      }
-    }
-
-    // For inline objects
-    if (target.kind === "object") {
-      return this.emitObjectType(
-        target.properties.map(p => ({ ...p, optional: true }))
-      );
-    }
-
-    // Fallback: emit as-is
-    return this.emitType(target);
+    const props = this.getProperties(target);
+    if (!props) return this.emitType(target);
+    return this.emitObjectType(props.map(p => ({ ...p, optional: true })));
   }
 
   private resolveRequired(target: TypeNode): JSONSchema {
-    if (target.kind === "reference") {
-      const decl = this.declarations.get(target.name);
-      if (decl && (decl.kind === "interface" || (decl.kind === "type_alias" && decl.type.kind === "object"))) {
-        const props = decl.kind === "interface" ? decl.properties : (decl.type as any).properties;
-        return this.emitObjectType(
-          props.map((p: PropertyNode) => ({ ...p, optional: false }))
-        );
-      }
-    }
-
-    if (target.kind === "object") {
-      return this.emitObjectType(
-        target.properties.map(p => ({ ...p, optional: false }))
-      );
-    }
-
-    return this.emitType(target);
+    const props = this.getProperties(target);
+    if (!props) return this.emitType(target);
+    return this.emitObjectType(props.map(p => ({ ...p, optional: false })));
   }
 
   private resolvePick(target: TypeNode, keys: TypeNode): JSONSchema {
@@ -1515,15 +1483,97 @@ export class Emitter {
     return null;
   }
 
-  private getProperties(node: TypeNode): PropertyNode[] | null {
-    if (node.kind === "object") return node.properties;
-    if (node.kind === "reference") {
-      const decl = this.declarations.get(node.name);
-      if (!decl) return null;
-      if (decl.kind === "interface") return decl.properties;
-      if (decl.kind === "type_alias" && decl.type.kind === "object") return decl.type.properties;
+  /**
+   * Resolve a type to its flat property list, or null when it is not a
+   * statically known object shape (unions, primitives, unresolved references...).
+   *
+   * Sees through everything that still describes a plain object: aliases,
+   * interface `extends`, intersections, parentheses, generic instantiations and
+   * nested utility types. That is what lets utility types compose, e.g.
+   * `Partial<Omit<T, K>>`, `Omit<Partial<T>, K>` or `Partial<Alias>`.
+   *
+   * `seen` guards against self-referential aliases/interfaces.
+   */
+  private getProperties(node: TypeNode, seen: Set<string> = new Set()): PropertyNode[] | null {
+    switch (node.kind) {
+      case "object":
+        return node.properties;
+
+      case "parenthesized":
+        return this.getProperties(node.inner, seen);
+
+      case "intersection":
+        return this.mergeProperties(node.members.map(m => this.getProperties(m, seen)));
+
+      case "reference":
+        return this.getReferenceProperties(node, seen);
+
+      default:
+        return null;
     }
-    return null;
+  }
+
+  private getReferenceProperties(
+    node: { kind: "reference"; name: string; typeArgs?: TypeNode[] },
+    seen: Set<string>
+  ): PropertyNode[] | null {
+    const typeArgs = node.typeArgs ?? [];
+
+    // A user declaration shadows a utility type of the same name
+    const decl = this.declarations.get(node.name);
+
+    if (!decl && typeArgs.length > 0) {
+      switch (node.name) {
+        case "Partial":
+        case "Required": {
+          const props = this.getProperties(typeArgs[0], seen);
+          const optional = node.name === "Partial";
+          return props ? props.map(p => ({ ...p, optional })) : null;
+        }
+        case "Pick":
+        case "Omit": {
+          if (typeArgs.length !== 2) return null;
+          const keyNames = this.extractKeyNames(typeArgs[1]);
+          const props = this.getProperties(typeArgs[0], seen);
+          if (!keyNames || !props) return null;
+          const keep = node.name === "Pick";
+          return props.filter(p => keyNames.has(p.name) === keep);
+        }
+        case "Readonly":
+        case "NonNullable":
+          return this.getProperties(typeArgs[0], seen);
+        default:
+          return null;
+      }
+    }
+
+    if (!decl || decl.kind === "enum") return null;
+    if (seen.has(decl.name)) return null;
+    const nextSeen = new Set(seen).add(decl.name);
+
+    const paramMap = typeArgs.length > 0 ? this.buildTypeParamMap(decl.typeParams, typeArgs) : undefined;
+    const subst = (t: TypeNode): TypeNode => (paramMap ? this.substituteTypeParams(t, paramMap) : t);
+
+    if (decl.kind === "type_alias") {
+      return this.getProperties(subst(decl.type), nextSeen);
+    }
+
+    // Interface: inherited properties first, own properties override them
+    const own: PropertyNode[] = paramMap
+      ? decl.properties.map(p => ({ ...p, type: subst(p.type) }))
+      : decl.properties;
+    const parents = (decl.extends ?? []).map(ext => this.getProperties(subst(ext), nextSeen));
+    return this.mergeProperties([...parents, own]);
+  }
+
+  /** Merge property lists in order; a later list overrides same-named properties. */
+  private mergeProperties(lists: (PropertyNode[] | null)[]): PropertyNode[] | null {
+    const merged = new Map<string, PropertyNode>();
+    for (const list of lists) {
+      if (!list) return null;
+      for (const prop of list) merged.set(prop.name, prop);
+    }
+    return [...merged.values()];
   }
 
   // ---------------------------------------------------------------------------
