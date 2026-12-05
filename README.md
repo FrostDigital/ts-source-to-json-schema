@@ -36,6 +36,7 @@ The trade-off is explicit: it handles the type constructs you'd actually use in 
   - Falls back to `$ref` when generic definition is not found
 - **Function/method members**: `onChange: (value: string) => void` and `findById(id: string): User` are omitted from the schema (functions have no JSON representation) instead of failing the conversion
 - **Utility types**: `Partial<T>`, `Required<T>`, `Pick<T, K>`, `Omit<T, K>`, `Record<K, V>`, `Readonly<T>`, `Set<T>`, `Map<K, V>`, `Promise<T>` (unwrapped)
+  - `Partial`, `Required`, `Pick` and `Omit` compose and apply to the resolved shape of their argument: `Partial<Omit<T, K>>`, `Omit<Partial<T>, K>`, `Partial<Alias>`, intersections, generic instantiations and interfaces with `extends` (inherited properties included)
 - **Local imports**: Automatic resolution of relative imports (`./` and `../`) across files
 - **JSDoc**: `/** description */` → `description`, plus tags: `@minimum`, `@maximum`, `@minLength`, `@maxLength`, `@pattern`, `@format`, `@minItems`, `@maxItems`, `@uniqueItems`, `@default`, `@deprecated`, `@title`, `@example`, `@additionalProperties`, `@oneOf`, `@anyOf`
   - On array properties (`string[]`, `Array<T>`, …) value constraints like `@format uuid` apply to the **items**, so `/** @format uuid */ to: string[]` validates every element
